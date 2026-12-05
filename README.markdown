@@ -65,6 +65,8 @@ Tagged releases are built by GitHub Actions: push a `v*` tag and the [Release wo
 
 The service needs a Blink1 on a USB port, `$MQTT_URL` set, and permission to talk to the USB device. Only the last part differs between platforms. Since v1.0.4 the service probes the device at startup (a no-op write, which also resets the LED to off) and exits with a clear error if it is unreachable, so a missing permission surfaces immediately instead of on the first command.
 
+Stop the service with Ctrl-C or SIGTERM: it turns the LED off and disconnects from the broker before exiting.
+
 ## Linux
 
 Linux is the deployment target: the service runs as the unprivileged `mqtt-blink1` user, so it needs a udev rule that grants access to the Blink1's USB IDs (`27b8:01ed`). Without it, startup fails with `Error: unable to access the Blink1 device: DeviceListError(Access)`.

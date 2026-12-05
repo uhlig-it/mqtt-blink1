@@ -1,9 +1,14 @@
 use blinkrs::Message;
 use clap::Parser;
 use device::Blink1;
+use mqtt::sync_channel::RecvTimeoutError;
 use mqtt::QOS_0;
 use paho_mqtt as mqtt;
 use serde_json::Result as SerdeJsonResult;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{env, process, thread, time::Duration};
 use url::Url;
 
@@ -18,6 +23,9 @@ const MQTT_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
 // Upper bound for the exponential reconnect backoff (§2.2)
 const MQTT_RECONNECT_MAX_INTERVAL: Duration = Duration::from_secs(64);
+
+// How often the message loop wakes up to notice a Ctrl-C.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -67,6 +75,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Error: {e}");
         eprintln!("{}", device_access_hint());
         process::exit(1);
+    }
+
+    // SIGINT must run the cleanup at the end of main (turn the LED off and
+    // disconnect) instead of terminating the process immediately. The handler
+    // only sets a flag; the message loop polls it.
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let interrupted = Arc::clone(&interrupted);
+        if let Err(e) = ctrlc::set_handler(move || interrupted.store(true, Ordering::SeqCst)) {
+            eprintln!("Error installing the interrupt handler: {e}");
+            process::exit(1);
+        }
     }
 
     // $MQTT_URL is deliberately read directly — it must not be exposed on the
@@ -184,39 +204,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    for msg in rx.iter() {
-        if let Some(msg) = msg {
-            let payload_str = msg.payload_str();
+    loop {
+        if interrupted.load(Ordering::SeqCst) {
+            break;
+        }
 
-            let result: SerdeJsonResult<blink1::Command> = serde_json::from_str(&payload_str);
+        // A bounded wait (instead of `rx.iter()`) lets a Ctrl-C reach the
+        // cleanup below; commands themselves are still handled synchronously.
+        match rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
+            Ok(Some(msg)) => {
+                let payload_str = msg.payload_str();
 
-            match result {
-                Ok(cmd) => {
-                    // Errors from the USB device or the status publish are
-                    // logged and the loop continues instead of aborting the
-                    // service (§2.3).
-                    if let Err(e) = handle_command(
-                        &|m| blink1.send(m).map(|_| ()).map_err(|e| e.to_string()),
-                        &|topic, color| publish_status(&client, topic, color),
-                        &options.status_topic,
-                        &cmd,
-                    ) {
-                        eprintln!("{e}");
+                let result: SerdeJsonResult<blink1::Command> = serde_json::from_str(&payload_str);
+
+                match result {
+                    Ok(cmd) => {
+                        // Errors from the USB device or the status publish are
+                        // logged and the loop continues instead of aborting the
+                        // service (§2.3).
+                        if let Err(e) = handle_command(
+                            &|m| blink1.send(m).map(|_| ()).map_err(|e| e.to_string()),
+                            &|topic, color| publish_status(&client, topic, color),
+                            &options.status_topic,
+                            &cmd,
+                        ) {
+                            eprintln!("{e}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Unable to parse message '{}': {}", payload_str, e);
                     }
                 }
-                Err(e) => {
-                    eprintln!("Unable to parse message '{}': {}", payload_str, e);
-                }
             }
-        } else {
-            reconnect_forever(&client, &options.command_topic);
+            // The connection ended (cleanly or not); §2.2's reconnect loop
+            // takes over unless a Ctrl-C asked us to stop.
+            Ok(None) => {
+                if interrupted.load(Ordering::SeqCst) {
+                    break;
+                }
+                reconnect_forever(&client, &options.command_topic, &interrupted);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    // The message stream ends when the connection is lost — at which point
-    // `rx.iter()` has already yielded `None` and §2.2's reconnect loop takes
-    // over — so this section is mostly defensive (§3.4). Collapsed from two
-    // dead blocks; log failed calls instead of panicking.
+    // The message stream ends when the connection is lost or the user pressed
+    // Ctrl-C. In both cases, turn the LED off and disconnect (§3.4). Collapsed
+    // from two dead blocks; log failed calls instead of panicking.
     if client.is_connected() {
         println!("\nDisconnecting...");
         if let Err(e) = client.unsubscribe(&options.command_topic) {
@@ -273,10 +308,13 @@ fn probe_device(blink1: &Blink1) -> Result<(), String> {
 
 /// Reconnects forever with capped exponential backoff (§2.2). On success,
 /// re-subscribes — the broker drops the subscription when the connection
-/// ends (§2.1) — and returns so the message loop can resume.
-fn reconnect_forever(cli: &mqtt::Client, topic: &str) {
+/// ends (§2.1) — and returns so the message loop can resume. Returns early if
+/// `interrupted` is set, so a Ctrl-C also works while the broker is down.
+fn reconnect_forever(cli: &mqtt::Client, topic: &str, interrupted: &AtomicBool) {
     for delay in ReconnectSchedule::new(MQTT_RECONNECT_INTERVAL, MQTT_RECONNECT_MAX_INTERVAL) {
-        thread::sleep(delay);
+        if sleep_interruptible(delay, interrupted) {
+            return;
+        }
         if cli.reconnect().is_ok() {
             eprintln!("Successfully reconnected");
             subscribe_command_topic(cli, topic);
@@ -284,6 +322,22 @@ fn reconnect_forever(cli: &mqtt::Client, topic: &str) {
         }
         eprintln!("Reconnect failed; retrying in {delay:?}");
     }
+}
+
+/// Sleeps for `total`, waking every 100 ms so that a Ctrl-C does not have to
+/// wait out the full reconnect backoff. Returns true if interrupted.
+fn sleep_interruptible(total: Duration, interrupted: &AtomicBool) -> bool {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut remaining = total;
+    while remaining > Duration::ZERO {
+        if interrupted.load(Ordering::SeqCst) {
+            return true;
+        }
+        let step = remaining.min(STEP);
+        thread::sleep(step);
+        remaining -= step;
+    }
+    interrupted.load(Ordering::SeqCst)
 }
 
 /// Subscribes to `topic` with QOS_0. Returns true on success. Called after
@@ -457,6 +511,21 @@ mod tests {
         assert!(delays.iter().all(|d| *d <= MQTT_RECONNECT_MAX_INTERVAL));
         // It is infinite: the service must never stop retrying.
         assert_eq!(delays.len(), 100);
+    }
+
+    #[test]
+    fn sleep_interruptible_stops_when_already_interrupted() {
+        let interrupted = AtomicBool::new(true);
+
+        // The full backoff must not be waited out on Ctrl-C.
+        assert!(sleep_interruptible(Duration::from_secs(64), &interrupted));
+    }
+
+    #[test]
+    fn sleep_interruptible_completes_when_not_interrupted() {
+        let interrupted = AtomicBool::new(false);
+
+        assert!(!sleep_interruptible(Duration::ZERO, &interrupted));
     }
 
     // --- §2.1: re-subscribe after every successful (re)connect ---
