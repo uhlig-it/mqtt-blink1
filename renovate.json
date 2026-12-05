@@ -26,10 +26,23 @@
       "platformAutomerge": true
     },
     {
-      "description": "Require human review for potentially breaking dependency updates.",
-      "matchUpdateTypes": ["minor", "major"],
+      "description": "Require human review for potentially breaking dependency updates. Digest and pin updates are included so Renovate assigns them when they cannot automerge: with the default assignAutomerge=false, an automerge-enabled PR is only assigned once its checks fail.",
+      "matchUpdateTypes": ["minor", "major", "digest", "pin"],
       "automerge": false,
       "assignees": ["suhlig"]
+    },
+    {
+      "description": "Digest updates pin a moving tag to a commit, which often has no release timestamp. With the default timestamp-required behaviour the renovate/stability-days check would stay pending forever, so the PR could never go green, never automerge, and github-heartbeat would treat it as in flight. Treat a missing timestamp as stable.",
+      "matchUpdateTypes": ["digest"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": "Auto-merge GitHub Actions digest updates once CI is green: the version does not change, only the pinned SHA, and CI covers the build. If checks fail, the assignment rule above still adds suhlig.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["digest"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
     }
   ]
 }
