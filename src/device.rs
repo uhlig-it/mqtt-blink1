@@ -2,13 +2,20 @@
 //!
 //! The service only needs three things from the device: to be created, to be
 //! counted, and to be written to. This module hides which USB stack provides
-//! them; for now that is libusb through `blinkrs` everywhere.
+//! them: every platform except macOS talks libusb through `blinkrs`; macOS
+//! uses hidapi, because libusb cannot capture the HID device without root.
 
 use blinkrs::Message;
 
+#[cfg(not(target_os = "macos"))]
 mod libusb;
+#[cfg(target_os = "macos")]
+mod macos;
 
+#[cfg(not(target_os = "macos"))]
 use libusb as imp;
+#[cfg(target_os = "macos")]
+use macos as imp;
 
 /// A device error with a message ready to be shown to the user.
 #[derive(Debug)]

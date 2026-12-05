@@ -240,11 +240,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Remediation hint for a failed device probe.
 ///
 /// The permission model differs per platform: Linux needs the udev rule from the
-/// deployment, macOS has no udev at all and instead requires root so that libusb
-/// may detach the HID kernel driver.
+/// deployment, macOS goes through hidapi as the logged-in user, and other
+/// platforms fall back to a generic USB-access hint.
 fn device_access_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "macOS has no udev rules: check that the Blink1 is plugged in, and run mqtt-blink1 as root (sudo or a LaunchDaemon) so libusb can detach the HID kernel driver."
+        "macOS has no udev rules: check that the Blink1 is plugged in and that this user may access HID devices. Accessing the Blink1 does not require root."
     } else if cfg!(target_os = "linux") {
         "Check that /etc/udev/rules.d/51-blink1.rules is installed and that the device node is accessible."
     } else {
@@ -501,6 +501,19 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("maximum"));
         assert_eq!(*calls.borrow(), 0);
+    }
+
+    // --- hidapi: the buffer's first byte is the HID report ID ---
+
+    #[test]
+    fn message_buffer_starts_with_hid_report_id() {
+        // hidapi's send_feature_report requires byte 0 to carry the report ID;
+        // the blink(1) uses report 1, which already matches `blinkrs`' layout
+        // (`[report id, 'n', r, g, b, ...]`).
+        let buf = blinkrs::Message::Immediate(blinkrs::Color::Three(1, 2, 3), None).buffer();
+
+        assert_eq!(buf[0], 1);
+        assert_eq!(&buf[2..5], &[1, 2, 3]);
     }
 
     // --- §3.3: unique client ID ---
