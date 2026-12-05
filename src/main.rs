@@ -1,5 +1,6 @@
-use blinkrs::{Blinkers, Message};
+use blinkrs::Message;
 use clap::Parser;
+use device::Blink1;
 use mqtt::QOS_0;
 use paho_mqtt as mqtt;
 use serde_json::Result as SerdeJsonResult;
@@ -7,6 +8,7 @@ use std::{env, process, thread, time::Duration};
 use url::Url;
 
 pub mod blink1;
+pub mod device;
 
 // Keep alive interval for the client session
 const MQTT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -50,7 +52,7 @@ pub struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options: Args = Args::parse();
 
-    let blink1: Blinkers = match Blinkers::new() {
+    let blink1: Blink1 = match Blink1::new() {
         Ok(b) => b,
         Err(_e) => {
             println!("unable to find device");
@@ -58,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // `Blinkers::new()` only creates a libusb context; it never touches the
+    // `Blink1::new()` only sets up the USB backend; it never touches the
     // device. Probe it here so that a missing udev rule (or an unplugged
     // device) fails loudly at startup instead of silently on the first command.
     if let Err(e) = probe_device(&blink1) {
@@ -252,20 +254,20 @@ fn device_access_hint() -> &'static str {
 
 /// Verifies at startup that the Blink1 is present and accessible.
 ///
-/// `Blinkers::new()` only creates a libusb context and never touches the
-/// device, so without this probe a missing udev rule (or an unplugged device)
-/// would go unnoticed until the first command arrives — possibly hours later.
+/// `Blink1::new()` only sets up the USB backend and never touches the device,
+/// so without this probe a missing udev rule (or an unplugged device) would go
+/// unnoticed until the first command arrives — possibly hours later.
 /// Enumeration alone is not enough: libusb lists devices without opening them,
 /// so it succeeds even without permission to use the device. A no-op write is
 /// what actually exercises access (and resets the LED to off).
-fn probe_device(blink1: &Blinkers) -> Result<(), String> {
+fn probe_device(blink1: &Blink1) -> Result<(), String> {
     match blink1.device_count() {
         Ok(0) => Err("no Blink1 device found".to_string()),
         Ok(_) => blink1
             .send(Message::Immediate(blinkrs::Color::Three(0, 0, 0), None))
             .map(|_| ())
-            .map_err(|e| format!("unable to access the Blink1 device: {e:?}")),
-        Err(e) => Err(format!("unable to enumerate USB devices: {e:?}")),
+            .map_err(|e| format!("unable to access the Blink1 device: {e}")),
+        Err(e) => Err(format!("unable to enumerate USB devices: {e}")),
     }
 }
 
