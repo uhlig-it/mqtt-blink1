@@ -86,7 +86,7 @@ The unit's `RestrictAddressFamilies` must include `AF_NETLINK`: libusb opens a n
 
 ## macOS
 
-macOS has no udev, so there are no udev rules to install. The Blink1 is a HID device, and libusb's macOS backend can only capture it (by detaching macOS's HID kernel driver) as root or with the `com.apple.vm.device-access` entitlement, which is meant for VM host applications; without either, the first USB access fails with `LIBUSB_ERROR_ACCESS`, which the service prints as `DeviceListError(Access)`. Everything else — building, the binary, `$MQTT_URL` — works as on Linux.
+macOS has no udev, so there are no udev rules to install. The service uses [hidapi](https://github.com/ruabmbua/hidapi-rs) on macOS: the Blink1 is a HID device, and IOHIDManager lets a normal user drive it. libusb, which the other platforms use, can only capture the device by detaching macOS's HID kernel driver, which requires root or the `com.apple.vm.device-access` entitlement and otherwise fails with `DeviceListError(Access)`. Running as root is no longer required.
 
 Check that macOS enumerates the Blink1:
 
@@ -94,13 +94,15 @@ Check that macOS enumerates the Blink1:
 system_profiler SPUSBDataType | grep -A 8 -i blink
 ```
 
-Then run the binary as root:
+Then run the binary as your normal user:
 
 ```sh
-sudo MQTT_URL='mqtt://user:pass@mqtt.example.com:1883' ./target/release/mqtt-blink1
+MQTT_URL='mqtt://user:pass@mqtt.example.com:1883' ./target/release/mqtt-blink1
 ```
 
-For a persistent setup, run it as a root LaunchDaemon, e.g. `/Library/LaunchDaemons/net.uhlig-it.mqtt-blink1.plist`:
+The service re-enumerates HID devices before every command, so unplugging and replugging the Blink1 while it runs needs no restart.
+
+For a persistent setup, run it as a LaunchDaemon or a per-user LaunchAgent (no root needed). For a root LaunchDaemon, use `/Library/LaunchDaemons/net.uhlig-it.mqtt-blink1.plist`; for a per-user LaunchAgent, put the same plist in `~/Library/LaunchAgents/`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -123,10 +125,11 @@ For a persistent setup, run it as a root LaunchDaemon, e.g. `/Library/LaunchDaem
 </plist>
 ```
 
-The plist is world-readable, so keep the URL and its credentials in a root-only file such as `/etc/mqtt-blink1.url` (`chmod 600`, owned by `root:wheel`) instead of in `EnvironmentVariables`. Load the daemon with:
+The plist is world-readable, so keep the URL and its credentials in a separate file instead of in `EnvironmentVariables`: for a LaunchDaemon, a root-only `/etc/mqtt-blink1.url` (`chmod 600`, owned by `root:wheel`); for a LaunchAgent, a file readable only by your user. Load it with one of:
 
 ```sh
 sudo launchctl bootstrap system /Library/LaunchDaemons/net.uhlig-it.mqtt-blink1.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/net.uhlig-it.mqtt-blink1.plist
 ```
 
 # Tests
