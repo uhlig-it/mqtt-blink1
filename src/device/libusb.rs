@@ -4,8 +4,8 @@
 //! `{ }`) that the debug representation is the only usable one; keep it so the
 //! user still sees e.g. `DeviceListError(Access)`.
 
-use super::DeviceError;
-use blinkrs::{Blinkers, Message};
+use super::{DeviceError, Message};
+use blinkrs::{Blinkers, Message as BlinkrsMessage};
 
 pub struct Blink1(Blinkers);
 
@@ -23,6 +23,16 @@ impl Blink1 {
     }
 
     pub fn send(&self, msg: Message) -> Result<usize, DeviceError> {
-        self.0.send(msg).map_err(|e| DeviceError(format!("{e:?}")))
+        self.0
+            .send(into_blinkrs(msg))
+            .map_err(|e| DeviceError(format!("{e:?}")))
+    }
+}
+
+fn into_blinkrs(msg: Message) -> BlinkrsMessage {
+    match msg {
+        Message::Immediate(color) => {
+            BlinkrsMessage::Immediate(blinkrs::Color::Three(color.r, color.g, color.b), None)
+        }
     }
 }

@@ -5,8 +5,7 @@
 //! root (or with a VM-specific entitlement). hidapi is target-gated in
 //! `Cargo.toml`, so this module is the only place that needs it.
 
-use super::DeviceError;
-use blinkrs::Message;
+use super::{DeviceError, Message};
 use hidapi::HidApi;
 use std::ffi::CString;
 use std::sync::Mutex;
@@ -38,8 +37,8 @@ impl Blink1 {
             return Err(DeviceError("no Blink1 device found".into()));
         }
 
-        // `blinkrs` sends this buffer with the report ID as the first byte;
-        // hidapi expects exactly the same convention, so no translation is
+        // The device layer formats the buffer with the report ID as the first
+        // byte; hidapi expects exactly that convention, so no translation is
         // needed.
         let buf = msg.buffer();
         let mut written = 0;

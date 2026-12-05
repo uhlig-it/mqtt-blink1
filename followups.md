@@ -6,7 +6,7 @@ This work moved macOS device access from libusb to hidapi so the service runs as
 
 - macOS: `27b8:01ed` enumerated; service starts unprivileged; color, blink, and replug all observed; Ctrl-C and SIGTERM turn the LED off.
 - Linux: aarch64 (`pi5`) unprivileged libusb run with color, blink, and both shutdown signals observed; the armv7 musl binary runs on `shop`, which had no Blink1 attached.
-- `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (22 tests), `cargo audit`, both macOS release builds, and both Linux musl release targets pass.
+- `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (23 tests), `cargo audit`, both macOS release builds, and both Linux musl release targets pass.
 
 ## Remaining hardware checks
 
@@ -18,9 +18,9 @@ This work moved macOS device access from libusb to hidapi so the service runs as
 
 ## Code follow-ups
 
-- [ ] Replace `blinkrs::Message`/`Color` and remove `blinkrs`/`rusb`/libusb from the macOS build; the hidapi backend still compiles an unused libusb.
-- [ ] After that, reconsider the armv7 cross-toolchain workarounds in `.github/workflows/release.yml` and `improvements.md` §5.4.
-- [ ] Ctrl-C during a long blink waits for the current command's sleep to finish. If that matters, make `handle_command`'s sleeps interruptible like `sleep_interruptible`.
+- [x] Replaced `blinkrs::Message`/`Color` with `device::Message`/`device::Color`; `blinkrs` (and with it `rusb`/libusb) is now a non-macOS dependency, so the macOS build no longer compiles it.
+- [ ] Reconsider the armv7 cross-toolchain workarounds in `.github/workflows/release.yml` and `improvements.md` §5.4. Still needed: the Linux armv7 target continues to link `blinkrs`/vendored libusb, which the macOS change does not affect.
+- [x] Ctrl-C during a long blink: `handle_command` now uses `sleep_interruptible` and stops the remaining blink cycles when interrupted.
 - [ ] `Blink1::new()` failure still prints `unable to find device` and exits 0 (pre-existing and deliberately out of scope).
 - [ ] Enumeration runs before every command; fall back to refresh-on-failed-open if IOKit enumeration ever becomes noticeable.
 

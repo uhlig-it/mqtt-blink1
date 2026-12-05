@@ -1,6 +1,5 @@
-use blinkrs::Message;
 use clap::Parser;
-use device::Blink1;
+use device::{Blink1, Color, Message};
 use mqtt::sync_channel::RecvTimeoutError;
 use mqtt::QOS_0;
 use paho_mqtt as mqtt;
@@ -227,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &|topic, color| publish_status(&client, topic, color),
                             &options.status_topic,
                             &cmd,
+                            &interrupted,
                         ) {
                             eprintln!("{e}");
                         }
@@ -266,7 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("Cleaning up...");
-    blink1.send(Message::Immediate(blinkrs::Color::Three(0, 0, 0), None))?;
+    blink1.send(Message::Immediate(Color::new(0, 0, 0)))?;
     client.stop_consuming();
 
     Ok(())
@@ -299,7 +299,7 @@ fn probe_device(blink1: &Blink1) -> Result<(), String> {
     match blink1.device_count() {
         Ok(0) => Err("no Blink1 device found".to_string()),
         Ok(_) => blink1
-            .send(Message::Immediate(blinkrs::Color::Three(0, 0, 0), None))
+            .send(Message::Immediate(Color::new(0, 0, 0)))
             .map(|_| ())
             .map_err(|e| format!("unable to access the Blink1 device: {e}")),
         Err(e) => Err(format!("unable to enumerate USB devices: {e}")),
@@ -390,13 +390,18 @@ impl Iterator for ReconnectSchedule {
 /// or leave the blink loop running blindly (§2.3). Status-publish errors are
 /// logged inside `publish_status` and ignored (§4.5). If the USB write itself
 /// failed, the LED's actual color is unknown; the next command will reset it.
+///
+/// A blink's pauses are interruptible: once `interrupted` is set, the remaining
+/// cycles are skipped so Ctrl-C does not have to wait out a long blink. The
+/// caller's cleanup then turns the LED off.
 fn handle_command(
-    send: &dyn Fn(blinkrs::Message) -> Result<(), String>,
+    send: &dyn Fn(Message) -> Result<(), String>,
     publish: &dyn Fn(&str, &blink1::Color),
     status_topic: &str,
     cmd: &blink1::Command,
+    interrupted: &AtomicBool,
 ) -> Result<(), String> {
-    let neutral = blinkrs::Color::Three(0, 0, 0);
+    let neutral = Color::new(0, 0, 0);
     let neutral_c = blink1::Color { r: 0, g: 0, b: 0 };
 
     match cmd {
@@ -406,26 +411,30 @@ fn handle_command(
             blink.validate()?;
 
             let interval = Duration::from_millis(blink.interval_ms);
-            let color = blinkrs::Color::Three(blink.color.r, blink.color.g, blink.color.b);
+            let color = Color::new(blink.color.r, blink.color.g, blink.color.b);
 
             for _ in 0..blink.count {
-                send(Message::Immediate(color, None))
+                if interrupted.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                send(Message::Immediate(color))
                     .map_err(|e| format!("Error sending blink color: {e}"))?;
                 publish(status_topic, &blink.color);
-                thread::sleep(interval);
-                send(Message::Immediate(neutral, None))
+                if sleep_interruptible(interval, interrupted) {
+                    return Ok(());
+                }
+                send(Message::Immediate(neutral))
                     .map_err(|e| format!("Error sending neutral color: {e}"))?;
                 publish(status_topic, &neutral_c);
-                thread::sleep(interval);
+                if sleep_interruptible(interval, interrupted) {
+                    return Ok(());
+                }
             }
             Ok(())
         }
         blink1::Command::Color { color } => {
-            send(Message::Immediate(
-                blinkrs::Color::Three(color.r, color.g, color.b),
-                None,
-            ))
-            .map_err(|e| format!("Error sending color: {e}"))?;
+            send(Message::Immediate(Color::new(color.r, color.g, color.b)))
+                .map_err(|e| format!("Error sending color: {e}"))?;
 
             publish(status_topic, color);
             Ok(())
@@ -550,7 +559,7 @@ mod tests {
     #[test]
     fn handle_command_blink_rejects_out_of_range_parameters() {
         let calls = RefCell::new(0u32);
-        let send = |_: blinkrs::Message| -> Result<(), String> {
+        let send = |_: Message| -> Result<(), String> {
             *calls.borrow_mut() += 1;
             Ok(())
         };
@@ -564,7 +573,8 @@ mod tests {
             },
         };
 
-        let result = handle_command(&send, &publish, "t", &cmd);
+        let interrupted = AtomicBool::new(false);
+        let result = handle_command(&send, &publish, "t", &cmd, &interrupted);
         // A rejected blink must not execute at all (§3.2): the error is
         // logged by the caller and the message is ignored.
         assert!(result.is_err());
@@ -577,11 +587,11 @@ mod tests {
     #[test]
     fn message_buffer_starts_with_hid_report_id() {
         // hidapi's send_feature_report requires byte 0 to carry the report ID;
-        // the blink(1) uses report 1, which already matches `blinkrs`' layout
-        // (`[report id, 'n', r, g, b, ...]`).
-        let buf = blinkrs::Message::Immediate(blinkrs::Color::Three(1, 2, 3), None).buffer();
+        // our buffer uses report 1 and the `'n'` immediate command.
+        let buf = Message::Immediate(Color::new(1, 2, 3)).buffer();
 
         assert_eq!(buf[0], 1);
+        assert_eq!(buf[1], b'n');
         assert_eq!(&buf[2..5], &[1, 2, 3]);
     }
 
@@ -610,14 +620,13 @@ mod tests {
 
     #[test]
     fn handle_command_color_sends_and_publishes() {
-        let sent: RefCell<Vec<blinkrs::Color>> = RefCell::new(Vec::new());
-        let send = |msg: blinkrs::Message| -> Result<(), String> {
+        let sent: RefCell<Vec<Color>> = RefCell::new(Vec::new());
+        let send = |msg: Message| -> Result<(), String> {
             match msg {
-                blinkrs::Message::Immediate(color, None) => {
+                Message::Immediate(color) => {
                     sent.borrow_mut().push(color);
                     Ok(())
                 }
-                other => Err(format!("unexpected message: {other:?}")),
             }
         };
         let published: RefCell<Vec<(String, u8)>> = RefCell::new(Vec::new());
@@ -633,11 +642,16 @@ mod tests {
             },
         };
 
-        assert!(handle_command(&send, &publish, "werkstatt/blink1/status", &cmd).is_ok());
-        assert_eq!(
-            sent.borrow().as_slice(),
-            &[blinkrs::Color::Three(10, 20, 30)]
-        );
+        let interrupted = AtomicBool::new(false);
+        assert!(handle_command(
+            &send,
+            &publish,
+            "werkstatt/blink1/status",
+            &cmd,
+            &interrupted
+        )
+        .is_ok());
+        assert_eq!(sent.borrow().as_slice(), &[Color::new(10, 20, 30)]);
         assert_eq!(
             published.borrow().as_slice(),
             &[("werkstatt/blink1/status".to_string(), 30u8)]
@@ -646,7 +660,7 @@ mod tests {
 
     #[test]
     fn handle_command_color_returns_err_on_send_failure() {
-        let send = |_: blinkrs::Message| -> Result<(), String> { Err("usb gone".to_string()) };
+        let send = |_: Message| -> Result<(), String> { Err("usb gone".to_string()) };
         let publish = |_: &str, _: &blink1::Color| {};
 
         let cmd = blink1::Command::Color {
@@ -657,7 +671,8 @@ mod tests {
             },
         };
 
-        let result = handle_command(&send, &publish, "t", &cmd);
+        let interrupted = AtomicBool::new(false);
+        let result = handle_command(&send, &publish, "t", &cmd, &interrupted);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("usb gone"));
     }
@@ -684,14 +699,13 @@ mod tests {
 
     #[test]
     fn handle_command_blink_publishes_per_half_cycle() {
-        let sent: RefCell<Vec<blinkrs::Color>> = RefCell::new(Vec::new());
-        let send = |msg: blinkrs::Message| -> Result<(), String> {
+        let sent: RefCell<Vec<Color>> = RefCell::new(Vec::new());
+        let send = |msg: Message| -> Result<(), String> {
             match msg {
-                blinkrs::Message::Immediate(color, None) => {
+                Message::Immediate(color) => {
                     sent.borrow_mut().push(color);
                     Ok(())
                 }
-                other => Err(format!("unexpected message: {other:?}")),
             }
         };
         let published: RefCell<Vec<(String, u8)>> = RefCell::new(Vec::new());
@@ -707,15 +721,23 @@ mod tests {
             },
         };
 
-        assert!(handle_command(&send, &publish, "werkstatt/blink1/status", &cmd).is_ok());
+        let interrupted = AtomicBool::new(false);
+        assert!(handle_command(
+            &send,
+            &publish,
+            "werkstatt/blink1/status",
+            &cmd,
+            &interrupted
+        )
+        .is_ok());
         // count=2 blinks: color, neutral, color, neutral
         assert_eq!(
             sent.borrow().as_slice(),
             &[
-                blinkrs::Color::Three(1, 2, 3),
-                blinkrs::Color::Three(0, 0, 0),
-                blinkrs::Color::Three(1, 2, 3),
-                blinkrs::Color::Three(0, 0, 0),
+                Color::new(1, 2, 3),
+                Color::new(0, 0, 0),
+                Color::new(1, 2, 3),
+                Color::new(0, 0, 0),
             ]
         );
         assert_eq!(
@@ -732,7 +754,7 @@ mod tests {
     #[test]
     fn handle_command_blink_stops_on_send_failure() {
         let calls = RefCell::new(0u32);
-        let send = |_: blinkrs::Message| -> Result<(), String> {
+        let send = |_: Message| -> Result<(), String> {
             *calls.borrow_mut() += 1;
             Err("usb gone".to_string())
         };
@@ -746,11 +768,38 @@ mod tests {
             },
         };
 
-        let result = handle_command(&send, &publish, "t", &cmd);
+        let interrupted = AtomicBool::new(false);
+        let result = handle_command(&send, &publish, "t", &cmd, &interrupted);
         // A dead USB device must stop this command, not the whole service:
         // the error is returned to the caller instead of being propagated.
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("usb gone"));
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    fn handle_command_blink_stops_early_when_interrupted() {
+        let interrupted = AtomicBool::new(false);
+        let calls = RefCell::new(0u32);
+        let send = |_: Message| -> Result<(), String> {
+            *calls.borrow_mut() += 1;
+            // Ctrl-C arrives while the first half-cycle is being sent; the
+            // following pause must return immediately instead of sleeping.
+            interrupted.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let publish = |_: &str, _: &blink1::Color| {};
+
+        let cmd = blink1::Command::Blink {
+            blink: blink1::Blink {
+                interval_ms: 10_000,
+                count: 100,
+                color: blink1::Color { r: 1, g: 1, b: 1 },
+            },
+        };
+
+        assert!(handle_command(&send, &publish, "t", &cmd, &interrupted).is_ok());
+        // Only the color, not the neutral half-cycle or a later blink, is sent.
         assert_eq!(*calls.borrow(), 1);
     }
 }
